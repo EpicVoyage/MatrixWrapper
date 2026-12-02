@@ -1,0 +1,4 @@
+# Builds go out as release downloads, not commits.
+build/
+.DS_Store
+.claude/
