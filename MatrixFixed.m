@@ -7,10 +7,14 @@
  * only updates the scale when the window's backing scale changes, which never happens on a 1x
  * display, so the layer stays at 0 for the whole run.
  *
+ * Matrix's settings also never stick. It saves them through ScreenSaverDefaults, and in the
+ * legacyScreenSaver host those writes are dropped: synchronize returns YES, but nothing reaches
+ * the preferences store, so every new process starts from the defaults.
+ *
  * This bundle loads an unmodified copy of Matrix.saver from its own Resources folder. Its
- * principal class hands out real Matrix views, so Matrix runs as it normally would. The only
- * change is a wrapper around -animateOneFrame that resets the layer scale to the window's scale
- * whenever the two disagree.
+ * principal class hands out real Matrix views, so Matrix runs as it normally would. It makes 2
+ * changes: a wrapper around -animateOneFrame resets the layer scale to the window's scale whenever
+ * the two disagree, and -defaults returns a plain NSUserDefaults suite that does save.
  */
 
 #import <ScreenSaver/ScreenSaver.h>
@@ -20,6 +24,7 @@
 #import <os/log.h>
 
 static NSString * const MATRIX_VIEW_CLASS = @"org_indirect_screensaver_Matrix";
+static NSString * const MATRIX_MODULE = @"org.indirect.screensaver.Matrix";
 
 static os_log_t fix_log;
 static Class matrix_view_class;
@@ -73,6 +78,28 @@ static void fix_animate(id self, SEL _cmd)
 	return;
 }
 
+/**
+ * Replaces Matrix's -defaults, which asks ScreenSaverDefaults for a new object on every call.
+ *
+ * The suite uses Matrix's own module name and lives in the screensaver's container, so the
+ * settings sheet and the running screensaver share it. Settings saved before this fix were
+ * per host and aren't read, so the first run starts from Matrix's defaults.
+ *
+ * @param self The Matrix view.
+ * @param _cmd The selector.
+ * @return NSUserDefaults The shared defaults for Matrix's module name.
+ */
+static id fix_defaults(id self, SEL _cmd)
+{
+	static NSUserDefaults *ret;
+	static dispatch_once_t once;
+
+	dispatch_once(&once, ^{
+		ret = [[NSUserDefaults alloc] initWithSuiteName:MATRIX_MODULE];
+	});
+	return ret;
+}
+
 #pragma mark - Principal class
 
 /**
@@ -110,6 +137,13 @@ static void fix_animate(id self, SEL _cmd)
 		os_log_error(fix_log, "Matrix.saver loaded, but it has no %{public}@ class.", MATRIX_VIEW_CLASS);
 		return;
 	}
+	// The settings fix doesn't depend on the scale fix, so install it first.
+	m = class_getInstanceMethod(matrix_view_class, NSSelectorFromString(@"defaults"));
+	if (m != NULL) {
+		method_setImplementation(m, (IMP)fix_defaults);
+	} else {
+		os_log_error(fix_log, "Matrix has no -defaults, so its settings won't be saved.");
+	}
 	// Matrix implements -animateOneFrame itself, so this swaps its own method and not ScreenSaverView's.
 	m = class_getInstanceMethod(matrix_view_class, @selector(animateOneFrame));
 	if (m == NULL) {
@@ -117,7 +151,7 @@ static void fix_animate(id self, SEL _cmd)
 		return;
 	}
 	orig_animate = method_setImplementation(m, (IMP)fix_animate);
-	os_log(fix_log, "Loaded Matrix from %{public}@ with the layer scale fix.", path);
+	os_log(fix_log, "Loaded Matrix from %{public}@ with the layer scale and settings fixes.", path);
 	return;
 }
 
