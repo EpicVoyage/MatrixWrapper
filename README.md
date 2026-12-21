@@ -1,9 +1,8 @@
 # Matrix Fixed
 
 A wrapper for the [Matrix screensaver](https://github.com/monroewilliams/MatrixDownload) by Monroe Williams that fixes
-random black screens and lost settings on macOS. It runs the original, unmodified Matrix.saver and replaces 2 of its
-methods at runtime: `animateOneFrame`, to correct the Metal layer's `contentsScale` before each frame, and `defaults`,
-so saved settings stick.
+random black screens and lost settings on macOS. It runs the original, unmodified Matrix.saver and hooks a few of
+its methods at runtime.
 
 ## The Problem
 
@@ -24,12 +23,17 @@ sheet and the screensaver were back to the defaults. Matrix saves through `Scree
 ## The Fix
 
 `MatrixFixed.m` loads Matrix.saver from inside its own bundle and hands out real Matrix views, so Matrix runs as
-usual. It makes 2 changes:
+usual. It makes 3 changes:
 
 - **Black screens.** It hooks Matrix's `animateOneFrame` with a check: if the layer's `contentsScale` doesn't match
   its window's `backingScaleFactor`, it resets it.
-- **Settings.** It replaces Matrix's `defaults` with a plain `NSUserDefaults` suite under Matrix's own module name,
-  `org.indirect.screensaver.Matrix`. Matrix's save and load code is unchanged, and the values now persist.
+- **Settings.** It replaces Matrix's `defaults` with a plain `NSUserDefaults` suite named
+  `io.github.epicvoyage.matrixfixed`. Matrix's save and load code is unchanged. The suite needs its own name because
+  macOS reads old per-host settings under Matrix's name first, so they would override anything you save.
+- **Stale settings.** Matrix only reads its settings when a view is created, and macOS can create one before you save.
+  The wrapper checks again when the screensaver starts, and rebuilds the view if the settings changed.
+
+The Options window also shows the wrapper's version instead of Matrix's, so you can tell which build you have.
 
 Since the developer hasn't taken on the issue, I'm releasing this workaround. If the original screensaver is fixed,
 expect this repo to disappear.
@@ -45,11 +49,11 @@ It needs macOS 14 or later, on Apple silicon or Intel.
 4. Pick **Matrix Fixed** in System Settings > Screen Saver. It isn't notarized, so macOS will ask you to allow it once
    under System Settings > Privacy & Security.
 
-Settings saved by Matrix before this fix were never stored, so the first run starts from Matrix's defaults. When the
-fix resets a layer, it logs a line you can see with:
+The first run starts from Matrix's defaults, so set your options once. When the fix resets a layer, it logs a line you
+can see with:
 
 ```sh
-log show --last 1h --predicate 'subsystem == "matrixfixed"'
+/usr/bin/log show --last 1h --predicate 'subsystem == "matrixfixed"'
 ```
 
 ## Building
@@ -64,11 +68,22 @@ The script uses the copy of Matrix.saver in this repo, or another copy if you pa
 still has its original signature, builds a universal bundle, signs it ad hoc, and zips it for release. The results are
 `build/MatrixFixed.saver` and `build/MatrixFixed.zip`.
 
+`./test.sh` checks the wrapper against the real Matrix.saver, outside System Settings. It builds its own copy in a
+temporary folder, so `build/` isn't touched.
+
 ## Limits
 
-- **Testing.** I've run the black screen fix for a week on 2 systems, with and without Retina. I saw 1 black screen in
-  that time and couldn't reproduce it, so there may be a second, rarer cause.
-- **Old settings.** Matrix's earlier per-host settings, if any were ever saved, aren't read.
+- **Testing.** I've run the black screen fix for several weeks. I saw another black screen in that time and couldn't
+  reproduce it, so there may be a second, rarer cause.
+- **Old Settings.** Settings saved by Matrix itself, or by the 1.1.5-beta release of this wrapper, aren't carried over.
+- **Not Notarized.** Sorry, I have not notarized this binary as a registered developer so MacOS requires you to install,
+  visit `System Settings` -> `Wallpaper` -> `Screen Saver...`, not delete, visit the bottom of "Privacy & Security",
+  approve this, then return to `Wallpaper` -> `Screen Saver...`.
+- **Preview Broken After Changing Settings.** MacOS bug. After saving the screen saver's options, the "preview" pane remains
+  black until you close System Settings and come back. Does not affect normal screen saver operation.
+- **Odd Settings Sequence Breaks** Another MacOS bug. `System Settings` -> `Wallpaper` -> `Screen Saver...` ->
+  `Options...` -> `OK` (close Options) -> `Done` (Close Screen Saver) -> `Screen Saver...` -> `Options...` doesn't work.
+  Close System Settings and come back.
 
 ## License
 

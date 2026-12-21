@@ -12,9 +12,11 @@
  * the preferences store, so every new process starts from the defaults.
  *
  * This bundle loads an unmodified copy of Matrix.saver from its own Resources folder. Its
- * principal class hands out real Matrix views, so Matrix runs as it normally would. It makes 2
+ * principal class hands out real Matrix views, so Matrix runs as it normally would. It makes 3
  * changes: a wrapper around -animateOneFrame resets the layer scale to the window's scale whenever
- * the two disagree, and -defaults returns a plain NSUserDefaults suite that does save.
+ * the two disagree, -defaults returns a plain NSUserDefaults suite that does save, and
+ * -startAnimation reloads settings that were saved after the view was created. The Options window
+ * also shows this wrapper's version, so people can tell which build they have.
  */
 
 #import <ScreenSaver/ScreenSaver.h>
@@ -24,11 +26,26 @@
 #import <os/log.h>
 
 static NSString * const MATRIX_VIEW_CLASS = @"org_indirect_screensaver_Matrix";
-static NSString * const MATRIX_MODULE = @"org.indirect.screensaver.Matrix";
+// This must not be Matrix's own name. Values in an old per-host file under that name override saved ones.
+static NSString * const SETTINGS_SUITE = @"io.github.epicvoyage.matrixfixed";
 
 static os_log_t fix_log;
 static Class matrix_view_class;
 static IMP orig_animate;
+static IMP orig_load_sim;
+static IMP orig_start;
+static IMP orig_sheet;
+static char LOADED_SETTINGS_KEY;
+
+/** The Matrix methods this wrapper calls. */
+@protocol matrix_view
+- (NSUserDefaults *)defaults;
+- (NSView *)renderView;
+- (void)setRenderView:(NSView *)view;
+- (void)load_prefs;
+- (void)setupView;
+- (NSTextField *)iTitle;
+@end
 
 #pragma mark - Fix
 
@@ -81,13 +98,13 @@ static void fix_animate(id self, SEL _cmd)
 /**
  * Replaces Matrix's -defaults, which asks ScreenSaverDefaults for a new object on every call.
  *
- * The suite uses Matrix's own module name and lives in the screensaver's container, so the
- * settings sheet and the running screensaver share it. Settings saved before this fix were
- * per host and aren't read, so the first run starts from Matrix's defaults.
+ * The suite lives in the screensaver's container, so the settings sheet and the running
+ * screensaver share it. It has its own name, so settings saved under Matrix's name aren't read
+ * and the first run starts from Matrix's defaults.
  *
  * @param self The Matrix view.
  * @param _cmd The selector.
- * @return NSUserDefaults The shared defaults for Matrix's module name.
+ * @return NSUserDefaults The shared defaults for this wrapper.
  */
 static id fix_defaults(id self, SEL _cmd)
 {
@@ -95,8 +112,79 @@ static id fix_defaults(id self, SEL _cmd)
 	static dispatch_once_t once;
 
 	dispatch_once(&once, ^{
-		ret = [[NSUserDefaults alloc] initWithSuiteName:MATRIX_MODULE];
+		ret = [[NSUserDefaults alloc] initWithSuiteName:SETTINGS_SUITE];
 	});
+	return ret;
+}
+
+/**
+ * Replaces Matrix's -load_sim_prefs: runs the original, then notes which settings the view loaded.
+ *
+ * @param self The Matrix view.
+ * @param _cmd The selector.
+ * @return void
+ */
+static void fix_load_sim(id self, SEL _cmd)
+{
+	NSDictionary *saved = [[self defaults] persistentDomainForName:SETTINGS_SUITE];
+
+	((void (*)(id, SEL))orig_load_sim)(self, _cmd);
+	objc_setAssociatedObject(self, &LOADED_SETTINGS_KEY, saved, OBJC_ASSOCIATION_COPY_NONATOMIC);
+	return;
+}
+
+/**
+ * Wraps -startAnimation to load settings that were saved after the view was created.
+ *
+ * Matrix only reads its settings in init, and macOS can create a view long before it runs. This
+ * rebuilds the render view the way init does, because loading a new cell size into a running
+ * simulation skips Matrix's own resizing. A preview is left alone, since it shows unsaved changes.
+ *
+ * @param self The Matrix view.
+ * @param _cmd The selector.
+ * @return void
+ */
+static void fix_start(id self, SEL _cmd)
+{
+	id <matrix_view> view = self;
+	NSDictionary *saved, *loaded;
+
+	if (![(ScreenSaverView *)self isPreview]) {
+		// Another process saves the settings, so ask for its latest values.
+		[[view defaults] synchronize];
+		saved = [[view defaults] persistentDomainForName:SETTINGS_SUITE];
+		loaded = objc_getAssociatedObject(self, &LOADED_SETTINGS_KEY);
+		if ((saved != loaded) && ![saved isEqual:loaded]) {
+			[[view renderView] removeFromSuperview];
+			[view setRenderView:nil];
+			// This only builds a render view when the renderer changed.
+			[view load_prefs];
+			if ([view renderView] == nil) {
+				[view setupView];
+			}
+			os_log(fix_log, "Reloaded settings that were saved after the view was created.");
+		}
+	}
+	((void (*)(id, SEL))orig_start)(self, _cmd);
+	return;
+}
+
+/**
+ * Wraps -configureSheet to show this wrapper's version in place of Matrix's.
+ *
+ * @param self The Matrix view.
+ * @param _cmd The selector.
+ * @return NSWindow The Options window.
+ */
+static id fix_sheet(id self, SEL _cmd)
+{
+	id ret = ((id (*)(id, SEL))orig_sheet)(self, _cmd);
+	NSString *version = [[NSBundle bundleForClass:NSClassFromString(@"MatrixFixed")]
+		objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+
+	if ((version != nil) && [self respondsToSelector:@selector(iTitle)]) {
+		[(id <matrix_view>)self iTitle].stringValue = [NSString stringWithFormat:@"Matrix %@ (EpicVoyage Wrapper)", version];
+	}
 	return ret;
 }
 
@@ -143,6 +231,19 @@ static id fix_defaults(id self, SEL _cmd)
 		method_setImplementation(m, (IMP)fix_defaults);
 	} else {
 		os_log_error(fix_log, "Matrix has no -defaults, so its settings won't be saved.");
+	}
+	m = class_getInstanceMethod(matrix_view_class, NSSelectorFromString(@"load_sim_prefs"));
+	if (m != NULL) {
+		orig_load_sim = method_setImplementation(m, (IMP)fix_load_sim);
+		// Matrix inherits -startAnimation, so this adds an override and leaves ScreenSaverView's alone.
+		orig_start = class_getMethodImplementation(matrix_view_class, @selector(startAnimation));
+		class_replaceMethod(matrix_view_class, @selector(startAnimation), (IMP)fix_start, "v@:");
+	} else {
+		os_log_error(fix_log, "Matrix has no -load_sim_prefs, so new settings may show up 1 run late.");
+	}
+	m = class_getInstanceMethod(matrix_view_class, @selector(configureSheet));
+	if (m != NULL) {
+		orig_sheet = method_setImplementation(m, (IMP)fix_sheet);
 	}
 	// Matrix implements -animateOneFrame itself, so this swaps its own method and not ScreenSaverView's.
 	m = class_getInstanceMethod(matrix_view_class, @selector(animateOneFrame));
